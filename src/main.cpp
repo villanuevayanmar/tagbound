@@ -455,6 +455,20 @@ KEEP float GetBossHealth() {
     for(const Enemy& e:game.enemies) if(e.alive&&e.boss) return e.hp;
     return 0.0f;
 }
+KEEP float GetBossPositionX() {
+    for(const Enemy& e:game.enemies) if(e.alive&&e.boss) return e.position.x;
+    return -1000.0f;
+}
+KEEP float GetBossPositionZ() {
+    for(const Enemy& e:game.enemies) if(e.alive&&e.boss) return e.position.z;
+    return -1000.0f;
+}
+KEEP float GetPlayerFacingX() { return game.player.facing.x; }
+KEEP float GetPlayerFacingZ() { return game.player.facing.z; }
+KEEP int GetProjectileCount() { return (int)game.projectiles.size(); }
+KEEP int GetTouchButtonState() { return touchButtons; }
+KEEP float GetAttackCooldown() { return attackCooldown; }
+
 KEEP float GetPlayerHealth() { return game.player.health; }
 KEEP float GetPlayerPositionX() { return game.player.position.x; }
 KEEP float GetPlayerPositionY() { return game.player.position.y; }

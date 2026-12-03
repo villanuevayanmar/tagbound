@@ -1437,6 +1437,16 @@ jobs:
               if (!points.length) return;
               await dispatchStabilityTouch('touchStart', points);
               try {
+                await stabilityPage.waitForTimeout(40);
+                if (buttons !== 0) {
+                  const activeButtons = await stabilityPage.evaluate(() =>
+                    Module.ccall('GetTouchButtonState', 'number', [], [])
+                  );
+                  if ((activeButtons & buttons) !== buttons) {
+                    throw new Error('M1 touch buttons did not reach the gameplay input state: ' +
+                      JSON.stringify({ expected: buttons, actual: activeButtons }));
+                  }
+                }
                 if (stickId !== null) {
                   await stabilityPage.waitForTimeout(30);
                   const moved = points.map(point => point.id === stickId
@@ -1636,35 +1646,86 @@ jobs:
               health: Module.ccall('GetBossHealth', 'number', [], []),
               mana: Module.ccall('GetPlayerMana', 'number', [], []),
               x: Module.ccall('GetPlayerPositionX', 'number', [], []),
-              z: Module.ccall('GetPlayerPositionZ', 'number', [], [])
+              z: Module.ccall('GetPlayerPositionZ', 'number', [], []),
+              facingX: Module.ccall('GetPlayerFacingX', 'number', [], []),
+              facingZ: Module.ccall('GetPlayerFacingZ', 'number', [], []),
+              bossX: Module.ccall('GetBossPositionX', 'number', [], []),
+              bossZ: Module.ccall('GetBossPositionZ', 'number', [], [])
             }));
             if (bossStart.health <= 0 || bossStart.mana < 24) {
               throw new Error('M1 boss/skill fixture did not load: ' + JSON.stringify(bossStart));
             }
-            await stabilityControl(0, -0.35, 68, 1200);
-            await stabilityControl(0, -0.35, 69, 120);
-            await stabilityControl(0, -0.35, 68, 850);
-            const movementState = await stabilityPage.evaluate(() => ({
-              x: Module.ccall('GetPlayerPositionX', 'number', [], []),
-              z: Module.ccall('GetPlayerPositionZ', 'number', [], [])
-            }));
-            if (Math.hypot(movementState.x - bossStart.x, movementState.z - bossStart.z) < 1) {
-              throw new Error('M1 stability scenario did not move the player through the real touch controls.');
+            await stabilityControl(0, -0.35, 64, 350);
+            await stabilityControl(0, -0.35, 65, 90);
+            await stabilityControl(0, -0.35, 64, 150);
+            const movementState = await stabilityPage.evaluate(() => {
+              const x = Module.ccall('GetPlayerPositionX', 'number', [], []);
+              const z = Module.ccall('GetPlayerPositionZ', 'number', [], []);
+              const facingX = Module.ccall('GetPlayerFacingX', 'number', [], []);
+              const facingZ = Module.ccall('GetPlayerFacingZ', 'number', [], []);
+              const bossX = Module.ccall('GetBossPositionX', 'number', [], []);
+              const bossZ = Module.ccall('GetBossPositionZ', 'number', [], []);
+              const dx = bossX - x, dz = bossZ - z;
+              const distance = Math.hypot(dx, dz);
+              return {
+                x, z, facingX, facingZ, bossX, bossZ, distance,
+                facingDot: distance > 0.001 ? (facingX * dx + facingZ * dz) / distance : 0
+              };
+            });
+            if (Math.hypot(movementState.x - bossStart.x, movementState.z - bossStart.z) < 0.5) {
+              throw new Error('M1 stability scenario did not move the player through the real touch controls: ' +
+                JSON.stringify({ bossStart, movementState }));
+            }
+            if (movementState.facingDot < 0.5) {
+              throw new Error('M1 player is not facing the boss after the touch movement test: ' +
+                JSON.stringify({ bossStart, movementState }));
             }
             await stabilityTap('.action.technique');
-            await stabilityPage.waitForTimeout(150);
-            const manaAfterSkill = await stabilityPage.evaluate(() =>
-              Module.ccall('GetPlayerMana', 'number', [], [])
-            );
-            if (manaAfterSkill >= bossStart.mana) {
+            await stabilityPage.waitForTimeout(180);
+            const postSkillState = await stabilityPage.evaluate(() => ({
+              mana: Module.ccall('GetPlayerMana', 'number', [], []),
+              bossHealth: Module.ccall('GetBossHealth', 'number', [], []),
+              projectileCount: Module.ccall('GetProjectileCount', 'number', [], [])
+            }));
+            if (postSkillState.mana >= bossStart.mana) {
               throw new Error('M1 stability scenario did not activate the equipped class skill.');
             }
-            await stabilityControl(0, 0, 4, 500);
-            await stabilityPage.waitForFunction(
-              (initialHealth) => Module.ccall('GetBossHealth', 'number', [], []) < initialHealth,
-              bossStart.health,
-              { timeout: 15000 }
-            );
+            console.log('M1 BOSS ATTACK SETUP: ' + JSON.stringify({ bossStart, movementState, postSkillState }));
+            await stabilityControl(0, 0, 4, 1400);
+            const attackState = await stabilityPage.evaluate(() => ({
+              bossHealth: Module.ccall('GetBossHealth', 'number', [], []),
+              playerX: Module.ccall('GetPlayerPositionX', 'number', [], []),
+              playerZ: Module.ccall('GetPlayerPositionZ', 'number', [], []),
+              facingX: Module.ccall('GetPlayerFacingX', 'number', [], []),
+              facingZ: Module.ccall('GetPlayerFacingZ', 'number', [], []),
+              bossX: Module.ccall('GetBossPositionX', 'number', [], []),
+              bossZ: Module.ccall('GetBossPositionZ', 'number', [], []),
+              projectileCount: Module.ccall('GetProjectileCount', 'number', [], []),
+              attackCooldown: Module.ccall('GetAttackCooldown', 'number', [], [])
+            }));
+            console.log('M1 BOSS ATTACK RESULT: ' + JSON.stringify(attackState));
+            try {
+              await stabilityPage.waitForFunction(
+                initialHealth => Module.ccall('GetBossHealth', 'number', [], []) < initialHealth,
+                bossStart.health,
+                { timeout: 15000 }
+              );
+            } catch (error) {
+              const failureState = await stabilityPage.evaluate(() => ({
+                bossHealth: Module.ccall('GetBossHealth', 'number', [], []),
+                playerX: Module.ccall('GetPlayerPositionX', 'number', [], []),
+                playerZ: Module.ccall('GetPlayerPositionZ', 'number', [], []),
+                facingX: Module.ccall('GetPlayerFacingX', 'number', [], []),
+                facingZ: Module.ccall('GetPlayerFacingZ', 'number', [], []),
+                bossX: Module.ccall('GetBossPositionX', 'number', [], []),
+                bossZ: Module.ccall('GetBossPositionZ', 'number', [], []),
+                projectiles: Module.ccall('GetProjectileCount', 'number', [], []),
+                attackCooldown: Module.ccall('GetAttackCooldown', 'number', [], []),
+                touchButtons: Module.ccall('GetTouchButtonState', 'number', [], [])
+              }));
+              throw new Error('M1 real-touch ranged attack did not damage the boss: ' +
+                JSON.stringify({ bossStart, movementState, postSkillState, attackState, failureState, message: String(error) }));
+            }
             const bossDamaged = await stabilityPage.evaluate(() =>
               Module.ccall('GetBossHealth', 'number', [], [])
             );
