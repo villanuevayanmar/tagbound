@@ -1460,6 +1460,30 @@ jobs:
                 await dispatchStabilityTouch('touchEnd', []);
               }
             };
+            const stabilityLook = async deltaX => {
+              const canvas = stabilityPage.locator('#canvas');
+              const box = await canvas.boundingBox();
+              if (!box) throw new Error('M1 touch-look canvas is unavailable.');
+              const id = nextStabilityTouchId++;
+              const x = box.x + box.width / 2;
+              const y = box.y + box.height / 2;
+              const endX = Math.max(box.x + 24, Math.min(box.x + box.width - 24, x + deltaX));
+              const appliedDelta = endX - x;
+              if (Math.abs(appliedDelta) < Math.abs(deltaX) * 0.8) {
+                throw new Error('M1 touch-look gesture exceeds the visible canvas bounds: ' +
+                  JSON.stringify({ deltaX, appliedDelta, box }));
+              }
+              await dispatchStabilityTouch('touchStart', [stabilityPoint(id, x, y)]);
+              try {
+                await stabilityPage.waitForTimeout(40);
+                await dispatchStabilityTouch('touchMove', [stabilityPoint(id, endX, y)]);
+                await stabilityPage.waitForTimeout(120);
+              } finally {
+                await dispatchStabilityTouch('touchEnd', []);
+              }
+              await stabilityPage.waitForTimeout(80);
+              return appliedDelta;
+            };
             const stabilityTap = async selector => {
               const action = stabilityPage.locator(selector);
               if (await action.count() !== 1 || !(await action.isVisible()) || !(await action.isEnabled())) {
@@ -1676,9 +1700,37 @@ jobs:
               throw new Error('M1 stability scenario did not move the player through the real touch controls: ' +
                 JSON.stringify({ bossStart, movementState }));
             }
-            if (movementState.facingDot < 0.5) {
-              throw new Error('M1 player is not facing the boss after the touch movement test: ' +
-                JSON.stringify({ bossStart, movementState }));
+            const aimTurn = await stabilityPage.evaluate(() => {
+              const facingX = Module.ccall('GetPlayerFacingX', 'number', [], []);
+              const facingZ = Module.ccall('GetPlayerFacingZ', 'number', [], []);
+              const playerX = Module.ccall('GetPlayerPositionX', 'number', [], []);
+              const playerZ = Module.ccall('GetPlayerPositionZ', 'number', [], []);
+              const bossX = Module.ccall('GetBossPositionX', 'number', [], []);
+              const bossZ = Module.ccall('GetBossPositionZ', 'number', [], []);
+              const targetYaw = Math.atan2(bossX-playerX,bossZ-playerZ);
+              const currentYaw = Math.atan2(facingX,facingZ);
+              const yawDelta = Math.atan2(Math.sin(targetYaw-currentYaw),Math.cos(targetYaw-currentYaw));
+              return { targetYaw,currentYaw,yawDelta,lookDeltaX:-yawDelta/0.008 };
+            });
+            const appliedLookDelta = await stabilityLook(aimTurn.lookDeltaX);
+            await stabilityControl(0,0,16,300);
+            const aimedState = await stabilityPage.evaluate(() => {
+              const playerX = Module.ccall('GetPlayerPositionX', 'number', [], []);
+              const playerZ = Module.ccall('GetPlayerPositionZ', 'number', [], []);
+              const facingX = Module.ccall('GetPlayerFacingX', 'number', [], []);
+              const facingZ = Module.ccall('GetPlayerFacingZ', 'number', [], []);
+              const bossX = Module.ccall('GetBossPositionX', 'number', [], []);
+              const bossZ = Module.ccall('GetBossPositionZ', 'number', [], []);
+              const dx = bossX-playerX, dz = bossZ-playerZ;
+              const distance = Math.hypot(dx,dz);
+              return {
+                playerX,playerZ,facingX,facingZ,bossX,bossZ,distance,
+                facingDot:distance>0.001?(facingX*dx+facingZ*dz)/distance:0
+              };
+            });
+            if (aimedState.facingDot < 0.92) {
+              throw new Error('M1 real touch-look and bow-aim controls did not face the boss: ' +
+                JSON.stringify({ bossStart,movementState,aimTurn,appliedLookDelta,aimedState }));
             }
             await stabilityTap('.action.technique');
             await stabilityPage.waitForTimeout(180);
