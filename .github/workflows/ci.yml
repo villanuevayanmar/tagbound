@@ -1264,7 +1264,11 @@ jobs:
             await portraitContext.close();
 
             // M1 three-minute gameplay stability run: real controls, ranged boss fight, city transition and frame sampling.
-            const stabilityContext = await browser.newContext({
+            const stabilityBrowser = await chromium.launch({
+              headless: true,
+              args: ['--use-gl=angle', '--use-angle=swiftshader', '--enable-webgl', '--ignore-gpu-blocklist']
+            });
+            const stabilityContext = await stabilityBrowser.newContext({
               viewport: { width: 844, height: 390 },
               deviceScaleFactor: 1,
               isMobile: true,
@@ -1276,6 +1280,22 @@ jobs:
             await stabilityPage.addInitScript(() => {
               const trace = { calls: 0, errors: [], installFailures: [] };
               Object.defineProperty(window, '__TAGBOUND_GL_TRACE', { value: trace });
+              window.__TAGBOUND_LONG_TASKS = [];
+              try {
+                const observer = new PerformanceObserver(list => {
+                  for (const entry of list.getEntries()) {
+                    window.__TAGBOUND_LONG_TASKS.push({
+                      startTime: Number(entry.startTime.toFixed(2)),
+                      duration: Number(entry.duration.toFixed(2))
+                    });
+                  }
+                  if (window.__TAGBOUND_LONG_TASKS.length > 32) {
+                    window.__TAGBOUND_LONG_TASKS.splice(0, window.__TAGBOUND_LONG_TASKS.length - 32);
+                  }
+                });
+                observer.observe({ type: 'longtask', buffered: true });
+              } catch (error) {}
+
               const originalGetContext = HTMLCanvasElement.prototype.getContext;
               HTMLCanvasElement.prototype.getContext = function(type, ...args) {
                 const gl = Reflect.apply(originalGetContext, this, [type, ...args]);
@@ -1457,6 +1477,19 @@ jobs:
               await dispatchStabilityTouch('touchEnd', []);
               await stabilityPage.waitForTimeout(80);
             };
+            await stabilityPage.evaluate(() => {
+              const originalCcall = Module.ccall;
+              window.__TAGBOUND_START_GAME_CALL_MS = null;
+              Module.ccall = function(...args) {
+                if (args[0] !== 'StartGame') return Reflect.apply(originalCcall, this, args);
+                const startedAt = performance.now();
+                try {
+                  return Reflect.apply(originalCcall, this, args);
+                } finally {
+                  window.__TAGBOUND_START_GAME_CALL_MS = Number((performance.now() - startedAt).toFixed(2));
+                }
+              };
+            });
             const startEventTrace = await stabilityPage.evaluate(() => {
               const button = document.querySelector('#start');
               if (!button) throw new Error('M1 Start button missing before touch instrumentation.');
@@ -1540,7 +1573,7 @@ jobs:
                   Module.ccall('GetActiveBossCount', 'number', [], []) === 1 &&
                   Module.ccall('IsBossArenaContained', 'number', [], []) === 1,
                 null,
-                { timeout: 10000 }
+                { timeout: 30000, polling: 100 }
               );
             } catch (error) {
               const startFailureState = await stabilityPage.evaluate(() => {
@@ -1554,6 +1587,10 @@ jobs:
                 };
                 return {
                   events: window.__TAGBOUND_START_EVENTS || [],
+                  startGameCallMs: window.__TAGBOUND_START_GAME_CALL_MS,
+                  longTasks: window.__TAGBOUND_LONG_TASKS || [],
+                  frameRate: read('GetFrameRate'),
+                  frameTimeMs: read('GetFrameTimeMs'),
                   introClass: intro?.className || null,
                   startDisabled: button?.disabled ?? null,
                   startHit: hit ? { tag: hit.tagName, id: hit.id, className: hit.className } : null,
@@ -1567,7 +1604,7 @@ jobs:
                   pageErrors: window.TagboundErrors?.list?.() || []
                 };
               });
-              const screenshot = await stabilityPage.screenshot({ fullPage: true }).catch(screenshotError => ({
+              const screenshot = await stabilityPage.screenshot({ fullPage: true, timeout: 5000 }).catch(screenshotError => ({
                 error: String(screenshotError)
               }));
               if (Buffer.isBuffer(screenshot)) writeFileSync('visual-review/m1-start-touch-failure.png', screenshot);
@@ -1575,6 +1612,25 @@ jobs:
                 message: String(error), startEventTrace, startFailureState,
                 screenshot: Buffer.isBuffer(screenshot) ? 'captured' : screenshot
               }));
+            }
+            const startTiming = await stabilityPage.evaluate(() => {
+              const events = window.__TAGBOUND_START_EVENTS || [];
+              const down = events.find(event => event.type === 'pointerdown' && event.target === 'start');
+              const click = events.find(event => event.type === 'click' && event.target === 'start');
+              return {
+                pointerDownToClickMs: down && click ? Number((click.time - down.time).toFixed(2)) : null,
+                startGameCallMs: window.__TAGBOUND_START_GAME_CALL_MS,
+                longTasks: window.__TAGBOUND_LONG_TASKS || [],
+                frameRate: Module.ccall('GetFrameRate', 'number', [], []),
+                frameTimeMs: Module.ccall('GetFrameTimeMs', 'number', [], [])
+              };
+            });
+            if (!Number.isFinite(startTiming.pointerDownToClickMs) ||
+                startTiming.pointerDownToClickMs > 1000 ||
+                !Number.isFinite(startTiming.startGameCallMs) ||
+                startTiming.startGameCallMs > 500) {
+              throw new Error('M1 start input/render pipeline exceeded its response budget: ' +
+                JSON.stringify({ startEventTrace, startTiming }));
             }
             const bossStart = await stabilityPage.evaluate(() => ({
               health: Module.ccall('GetBossHealth', 'number', [], []),
@@ -1778,6 +1834,7 @@ jobs:
             writeFileSync('visual-review/m1-stability-end.png', stabilityEndImage);
             await backgroundPage.close();
             await stabilityContext.close();
+            await stabilityBrowser.close();
 
             // Force a real WebGL context loss in an isolated session and verify recovery reloads raylib.
             const recoveryContext = await browser.newContext({
